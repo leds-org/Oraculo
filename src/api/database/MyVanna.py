@@ -15,12 +15,61 @@ DB_USER = env["DB_USER"]
 DB_PASSWORD = env["DB_PASSWORD"]
 DB_URL = env["DB_URL"]
 
-class MyVanna(ChromaDB_VectorStore, GoogleGeminiChat):
+class ChromaDB_VectorStoreReset(ChromaDB_VectorStore):
     def __init__(self, config=None):
         if config is None:
             config = {}
         
-        ChromaDB_VectorStore.__init__(self, config=config)
+        # Força o reset na inicialização
+        config["reset_on_init"] = config.get("reset_on_init", True)
+        
+        super().__init__(config=config)
+        
+        # Limpa as coleções após a inicialização padrão
+        if config["reset_on_init"]:
+            self._reset_collections()
+            
+            # Recria as coleções vazias
+            collection_metadata = config.get("collection_metadata", None)
+            self.documentation_collection = self.chroma_client.get_or_create_collection(
+                name="documentation",
+                embedding_function=self.embedding_function,
+                metadata=collection_metadata,
+            )
+            self.ddl_collection = self.chroma_client.get_or_create_collection(
+                name="ddl",
+                embedding_function=self.embedding_function,
+                metadata=collection_metadata,
+            )
+            self.sql_collection = self.chroma_client.get_or_create_collection(
+                name="sql",
+                embedding_function=self.embedding_function,
+                metadata=collection_metadata,
+            )
+
+    def _reset_collections(self):
+        """Limpa todas as coleções existentes"""
+        try:
+            self.chroma_client.delete_collection("documentation")
+        except Exception:
+            pass
+        
+        try:
+            self.chroma_client.delete_collection("ddl")
+        except Exception:
+            pass
+        
+        try:
+            self.chroma_client.delete_collection("sql")
+        except Exception:
+            pass
+
+class MyVanna(ChromaDB_VectorStoreReset, GoogleGeminiChat):
+    def __init__(self, config=None):
+        if config is None:
+            config = {}
+        
+        ChromaDB_VectorStoreReset.__init__(self, config=config)
         
         GEMINI_API_KEY = config.get('api_key')
         GEMINI_MODEL_NAME = config.get('model_name')
@@ -115,120 +164,50 @@ class MyVanna(ChromaDB_VectorStore, GoogleGeminiChat):
 
 
     def prepare(self):
+        """
+        Prepara o Vanna com treinamento inicial CORRIGIDO
+        
+        Args:
+            force_retrain: Se True, força o retreinamento mesmo se já existir cache
+        """
+        
+        # Conectar ao banco
         self.connect_to_postgres(
-            host = DB_HOST,
-            port = DB_PORT,
-            dbname = DB_NAME,
-            user = DB_USER,
-            password = DB_PASSWORD
+            host=DB_HOST,
+            port=DB_PORT,
+            dbname=DB_NAME,
+            user=DB_USER,
+            password=DB_PASSWORD
         )
 
-        schema = self.get_schema()
+        
+        print("[Vanna] → Iniciando treinamento (isso consome API quota)...")
+        
+        # =========================================================================
+        # ETAPA 1: Treinar com DDL (estrutura real do banco)
+        # =========================================================================
+        print("[Vanna] 1/2 Treinando DDL...")
+        self.train(ddl=self.get_schema())
 
-        self.train(ddl=self.schema)
+        print("[Vanna] 2/2 Treinando SQL Examples e documentação...")
+        self.train(sql=open("src/api/database/sql_examples.sql").read())
 
         self.train(documentation="""
-        A tabela repository armazena os repositórios, identificados por um ID único e nome.
+            O banco contempla atividades de GitHub:
 
-        A tabela user contém informações dos usuários, como login e URL de perfil. É usada como referência em outras tabelas, como quem criou issues, pull requests e milestones.
+            - user_info: usuários
+            - repository: repositórios
+            - branch: branches dos repositórios
+            - issue: issues criadas
+            - pull_requests: PRs
+            - commits: commits de usuários, podendo referenciar PRs
+            - issue_assignees / pull_request_assignees: responsáveis
+            - milestone: grupo de issues e PRs
 
-        A tabela milestone representa marcos definidos nos repositórios, contendo título, descrição, número, estado (aberta ou fechada), datas de criação e atualização, o repositório ao qual pertence e o usuário criador.
+            Consultas esperadas: ranking, agregações, contagem de atividades, obtenção de repositórios mais ativos e etc.
 
-        A tabela issue armazena tarefas ou bugs reportados. Contém título, corpo, número, autor, repositório, milestone relacionada, datas e URL. As atribuições de usuários a uma issue são registradas em issue_assignees.
-
-        A tabela pull_requests armazena os pull requests criados nos repositórios. Inclui título, corpo, número, estado, criador, repositório, milestone (opcional), datas e URL. Os responsáveis são registrados em pull_request_assignees.
-
-        A tabela branch armazena os nomes de branches de cada repositório.
-
-        A tabela commits armazena cada commit feito. Cada registro contém o SHA, mensagem, autor (usuário), repositório, branch (opcional), data de criação e URL. Também há referência à tabela de usuários.
-
-        A tabela parents_commits representa a relação entre commits e seus pais (para commits com múltiplos ancestrais, como em merges). Usa o SHA do commit pai e o ID do commit filho.
-
-        A tabela issue_assignees relaciona múltiplos usuários a uma mesma issue, representando atribuições de tarefas. É uma tabela de junção entre issues e usuários.
-
-        A tabela pull_request_assignees relaciona múltiplos usuários a um pull request, permitindo registrar quem é responsável por revisar ou aprovar um PR.
-
-        O modelo garante integridade por meio de chaves estrangeiras, e unicidade de registros por restrições compostas (como número + repositório para issues, pull requests e milestones).
-        """)
+            """)
         
-        self.train(sql="""
-        -- 1. Repositórios com mais issues abertas
-        SELECT
-            r.name AS repositorio,
-            COUNT(*) AS total_issues_abertas,
-            MAX(i.created_at) AS data_ultima_issue
-        FROM
-            issue i
-        JOIN
-            repository r ON i.repository_id = r.id
-        WHERE
-            i.state = 'open'
-        GROUP BY
-            r.name
-        ORDER BY
-            total_issues_abertas DESC
-        LIMIT 10;
-        """)
 
-        self.train(sql="""
-        -- 2. Top 5 usuários com mais commits registrados
-        SELECT
-            u.login,
-            COUNT(*) AS total_commits
-        FROM
-            commits c
-        JOIN
-            user_info u ON c.user_id = u.id
-        GROUP BY
-            u.login
-        ORDER BY
-            total_commits DESC
-        LIMIT 5;
-        """)
 
-        self.train(sql="""
-        -- 3. Total de pull requests abertos por repositório
-        SELECT
-            r.name AS repositorio,
-            COUNT(*) AS total_pr_abertos
-        FROM
-            pull_requests pr
-        JOIN
-            repository r ON pr.repository_id = r.id
-        WHERE
-            pr.state = 'open'
-        GROUP BY
-            r.name
-        ORDER BY
-            total_pr_abertos DESC;
-        """)
-
-        self.train(sql="""
-        -- 4. Número de issues por milestone
-        SELECT
-            m.title AS milestone,
-            COUNT(*) AS total_issues
-        FROM
-            issue i
-        JOIN
-            milestone m ON i.milestone_id = m.id
-        GROUP BY
-            m.title
-        ORDER BY
-            total_issues DESC;
-        """)
-
-        self.train(sql="""
-        -- 5. Commits feitos por branch
-        SELECT
-            b.name AS branch,
-            COUNT(*) AS total_commits
-        FROM
-            commits c
-        JOIN
-            branch b ON c.branch_id = b.id
-        GROUP BY
-            b.name
-        ORDER BY
-            total_commits DESC;
-        """)
+        
